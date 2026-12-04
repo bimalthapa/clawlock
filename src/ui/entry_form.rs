@@ -3,19 +3,23 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::component::{ActiveTheme, Icon, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use clawlock::vault::generator::{GeneratorOptions, generate_password};
+use clawlock::vault::generator::GeneratorOptions;
+
+use super::generator_panel::{GeneratorEvent, GeneratorPanel};
 use clawlock::vault::{Credential, PasswordEntry, Vault};
 
 pub enum EntryFormEvent {
     /// Saved; carries the entry's id.
     Saved(String),
+    /// The generator's settings changed (to remember them for next time).
+    GeneratorOptionsChanged(GeneratorOptions),
 }
 
 pub struct EntryForm {
@@ -30,7 +34,10 @@ pub struct EntryForm {
     notes: Entity<TextareaState>,
     /// Existing categories, offered as one-click choices.
     categories: Vec<String>,
+    /// Settings for the generate button (the generator panel's last choice).
+    generator_options: GeneratorOptions,
     error: Option<SharedString>,
+    generator_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -41,6 +48,7 @@ impl EntryForm {
         vault: Arc<Vault>,
         existing: Option<&PasswordEntry>,
         categories: Vec<String>,
+        generator_options: GeneratorOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -105,7 +113,9 @@ impl EntryForm {
             category,
             notes,
             categories,
+            generator_options,
             error,
+            generator_subscription: None,
             _subscriptions: subs,
         }
     }
@@ -114,14 +124,52 @@ impl EntryForm {
         self.editing.is_none()
     }
 
-    fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match generate_password(GeneratorOptions::default()) {
-            Ok(mut pw) => {
-                self.password.update(cx, |s, cx| s.set_value(pw.clone(), window, cx));
-                pw.zeroize();
+    /// Open the generator panel on top of this form; "Use password" fills the field.
+    fn open_generator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = self.generator_options;
+        let panel = cx.new(|cx| GeneratorPanel::new(options, window, cx));
+        self.generator_subscription = Some(cx.subscribe(&panel, |this, _, event, cx| {
+            if let GeneratorEvent::OptionsChanged(options) = event {
+                this.generator_options = *options;
+                cx.emit(EntryFormEvent::GeneratorOptionsChanged(*options));
             }
-            Err(e) => self.error = Some(format!("Couldn't generate a password: {e}").into()),
+        }));
+        let form = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (use_panel, use_form) = (panel.clone(), form.clone());
+            dialog
+                .title("Generate a password")
+                .w(px(500.))
+                .margin_top(px(64.))
+                .child(panel.clone())
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("gen-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("gen-use").primary().label("Use password").on_click(
+                            move |_, window, cx| {
+                                let password = use_panel.update(cx, |panel, _| panel.take_password());
+                                // Closes only this panel; the form underneath stays open.
+                                window.close_dialog(cx);
+                                use_form.update(cx, |form, cx| form.use_password(password, window, cx)).ok();
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn use_password(&mut self, password: Zeroizing<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.generator_subscription = None;
+        if password.is_empty() {
+            return;
         }
+        self.password.update(cx, |s, cx| {
+            s.set_value(password.as_str().to_string(), window, cx);
+            s.focus(window, cx);
+        });
+        self.error = None;
         cx.notify();
     }
 
@@ -250,8 +298,8 @@ impl Render for EntryForm {
                 Button::new("generate")
                     .outline()
                     .icon(Icon::new(IconName::Dices))
-                    .tooltip("Generate a strong password")
-                    .on_click(cx.listener(|this, _, window, cx| this.generate(window, cx))),
+                    .tooltip("Generate a password…")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_generator(window, cx))),
             );
 
         let category = div()

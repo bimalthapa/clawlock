@@ -3,6 +3,7 @@
 pub mod app;
 pub mod assets;
 pub mod entry_form;
+pub mod generator_panel;
 pub mod listing;
 pub mod lock_screen;
 pub mod theme;

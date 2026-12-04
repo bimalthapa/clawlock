@@ -131,9 +131,79 @@ pub fn generate_password(opts: GeneratorOptions) -> Result<String, String> {
     String::from_utf8(password).map_err(|e| format!("Failed to create password string: {}", e))
 }
 
+/// Bits of entropy of a password made with `opts`: length × log2(charset size).
+/// (The one-from-each-set rule lowers this a hair; it's ignored here.)
+pub fn entropy_bits(opts: GeneratorOptions) -> f64 {
+    let charset: usize = [
+        (opts.uppercase, UPPER.len()),
+        (opts.lowercase, LOWER.len()),
+        (opts.numbers, DIGITS.len()),
+        (opts.symbols, SYMS.len()),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, n)| n)
+    .sum();
+    if charset == 0 {
+        return 0.0;
+    }
+    opts.length as f64 * (charset as f64).log2()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strength {
+    Weak,
+    Fair,
+    Strong,
+    VeryStrong,
+}
+
+impl Strength {
+    pub fn from_bits(bits: f64) -> Self {
+        match bits {
+            b if b < 50.0 => Strength::Weak,
+            b if b < 75.0 => Strength::Fair,
+            b if b < 100.0 => Strength::Strong,
+            _ => Strength::VeryStrong,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Strength::Weak => "Weak",
+            Strength::Fair => "Fair",
+            Strength::Strong => "Strong",
+            Strength::VeryStrong => "Very strong",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opts(length: u32, upper: bool, lower: bool, numbers: bool, symbols: bool) -> GeneratorOptions {
+        GeneratorOptions { length, uppercase: upper, lowercase: lower, numbers, symbols }
+    }
+
+    #[test]
+    fn entropy_is_length_times_log2_of_charset() {
+        // 26 lowercase letters: log2(26) ≈ 4.70 bits each.
+        assert!((entropy_bits(opts(10, false, true, false, false)) - 47.0).abs() < 0.1);
+        // All four sets: 26+26+10+26 = 88 characters, ≈ 6.46 bits each.
+        assert!((entropy_bits(opts(20, true, true, true, true)) - 129.2).abs() < 0.1);
+        assert_eq!(entropy_bits(opts(20, false, false, false, false)), 0.0);
+    }
+
+    #[test]
+    fn strength_labels() {
+        assert_eq!(Strength::from_bits(40.0), Strength::Weak);
+        assert_eq!(Strength::from_bits(60.0), Strength::Fair);
+        assert_eq!(Strength::from_bits(90.0), Strength::Strong);
+        assert_eq!(Strength::from_bits(129.0), Strength::VeryStrong);
+        // Default options are "very strong".
+        assert_eq!(Strength::from_bits(entropy_bits(GeneratorOptions::default())), Strength::VeryStrong);
+    }
 
     #[test]
     fn respects_length_and_sets() {

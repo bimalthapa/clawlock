@@ -18,6 +18,8 @@ use clawlock::vault::{PasswordEntry, Vault, clipboard};
 
 use super::assets::CLAW_ICON;
 use super::entry_form::{EntryForm, EntryFormEvent};
+use super::generator_panel::{GeneratorEvent, GeneratorPanel};
+use clawlock::vault::generator::GeneratorOptions;
 use super::listing::{self, Filter};
 
 actions!(
@@ -31,7 +33,8 @@ actions!(
         FocusSearch,
         NewEntry,
         EditEntry,
-        DeleteEntry
+        DeleteEntry,
+        OpenGenerator
     ]
 );
 
@@ -44,6 +47,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-f", FocusSearch, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-n", NewEntry, Some(VIEW_CONTEXT)),
+        KeyBinding::new("cmd-g", OpenGenerator, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-e", EditEntry, Some(LIST_CONTEXT)),
         KeyBinding::new("cmd-backspace", DeleteEntry, Some(LIST_CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(LIST_CONTEXT)),
@@ -77,6 +81,8 @@ pub struct VaultView {
     scroll: ScrollHandle,
     ticker: Option<Task<()>>,
     form_subscription: Option<Subscription>,
+    /// Generator settings, shared by the panel and the form's generate button.
+    generator_options: GeneratorOptions,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -108,6 +114,7 @@ impl VaultView {
             scroll: ScrollHandle::new(),
             ticker: None,
             form_subscription: None,
+            generator_options: GeneratorOptions::default(),
             _subscriptions: vec![sub],
         };
         this.reload(window, cx);
@@ -372,11 +379,16 @@ impl VaultView {
         let existing = id.and_then(|id| self.entries.iter().find(|e| e.id == id).cloned());
         let categories = self.category_names();
         let vault = self.vault.clone();
-        let form = cx.new(|cx| EntryForm::new(vault, existing.as_ref(), categories, window, cx));
+        let options = self.generator_options;
+        let form = cx.new(|cx| EntryForm::new(vault, existing.as_ref(), categories, options, window, cx));
         self.form_subscription = Some(cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
             EntryFormEvent::Saved(id) => {
                 window.close_dialog(cx);
                 this.after_save(id.clone(), window, cx);
+            }
+            EntryFormEvent::GeneratorOptionsChanged(options) => {
+                this.vault.touch();
+                this.generator_options = *options;
             }
         }));
 
@@ -404,6 +416,54 @@ impl VaultView {
                                 save_form.update(cx, |form, cx| form.save(window, cx));
                             },
                         )),
+                )
+        });
+    }
+
+    fn open_generator(&mut self, _: &OpenGenerator, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.vault.touch();
+        let options = self.generator_options;
+        let panel = cx.new(|cx| GeneratorPanel::new(options, window, cx));
+        self.form_subscription = Some(cx.subscribe_in(&panel, window, |this, _, event, window, cx| match event {
+            GeneratorEvent::OptionsChanged(options) => {
+                this.vault.touch();
+                this.generator_options = *options;
+            }
+            GeneratorEvent::Copied => {
+                window.close_dialog(cx);
+                this.form_subscription = None;
+                this.note = None;
+                this.clipboard_clears = Some(Instant::now() + clipboard::CLEAR_AFTER);
+                this.start_ticker(cx);
+                this.focus_list(window, cx);
+                cx.notify();
+            }
+        }));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let copy_panel = panel.clone();
+            dialog
+                .title("Password generator")
+                .w(px(500.))
+                .margin_top(px(48.))
+                .child(panel.clone())
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(Button::new("close").label("Close").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(
+                            Button::new("copy")
+                                .primary()
+                                .icon(Icon::new(IconName::Copy))
+                                .label("Copy password")
+                                .on_click(move |_, _, cx| {
+                                    copy_panel.update(cx, |panel, cx| panel.copy(cx));
+                                }),
+                        ),
                 )
         });
     }
@@ -551,6 +611,12 @@ impl VaultView {
             .child(div().id("filters").flex_1().min_h_0().overflow_y_scroll().child(nav))
             .child(
                 div().pt(px(8.)).flex().gap(px(4.)).child(
+                    Button::new("generator")
+                        .ghost()
+                        .icon(Icon::new(IconName::Dices))
+                        .tooltip("Password generator (⌘G)")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_generator(&OpenGenerator, window, cx))),
+                ).child(
                     Button::new("lock")
                         .ghost()
                         .icon(Icon::new(IconName::Lock))
@@ -937,6 +1003,7 @@ impl Render for VaultView {
             .key_context(VIEW_CONTEXT)
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::new_entry))
+            .on_action(cx.listener(Self::open_generator))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.render_sidebar(cx))

@@ -39,6 +39,7 @@ pub fn init(cx: &mut App) {
             name: "Entry".into(),
             items: vec![
                 MenuItem::action("New Entry…", vault_view::NewEntry),
+                MenuItem::action("Password Generator…", vault_view::OpenGenerator),
                 MenuItem::action("Edit Entry…", vault_view::EditEntry),
                 MenuItem::separator(),
                 MenuItem::action("Copy Password", vault_view::CopyPassword),
