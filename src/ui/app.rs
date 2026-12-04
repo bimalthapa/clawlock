@@ -3,14 +3,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
 
-use clawlock::vault::Vault;
+use clawlock::vault::{Vault, clipboard};
 
-use gpui_kit::assets::IconName;
 use super::lock_screen::{LockScreen, LockScreenEvent};
+use super::vault_view::{self, VaultView, VaultViewEvent};
 use super::{theme, window_size};
 
 actions!(clawlock, [Quit, CloseWindow, LockVault]);
@@ -18,6 +17,9 @@ actions!(clawlock, [Quit, CloseWindow, LockVault]);
 /// App-level actions, shortcuts and menus. Call once at startup.
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+    // Don't leave a copied password behind.
+    cx.on_app_quit(|_| async { clipboard::clear_now() }).detach();
+    vault_view::init(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
@@ -64,7 +66,7 @@ pub fn open_main_window(vault: Arc<Vault>, cx: &mut App) {
 
 enum Screen {
     Locked(Entity<LockScreen>),
-    Unlocked,
+    Unlocked(Entity<VaultView>),
 }
 
 pub struct ClawlockApp {
@@ -81,19 +83,24 @@ impl ClawlockApp {
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             theme::follow_system(window, cx);
         });
+        let lock = cx.new(|cx| LockScreen::new(vault.clone(), window, cx));
         let mut this = Self {
             vault,
-            screen: Screen::Unlocked,
+            screen: Screen::Locked(lock.clone()),
             vault_size: window_size::VAULT_DEFAULT,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![appearance],
         };
-        this.show_lock_screen(window, cx);
+        this.set_lock_screen(lock, window, cx);
         this
     }
 
     fn show_lock_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lock = cx.new(|cx| LockScreen::new(self.vault.clone(), window, cx));
+        self.set_lock_screen(lock, window, cx);
+    }
+
+    fn set_lock_screen(&mut self, lock: Entity<LockScreen>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe_in(&lock, window, |this, _, event, window, cx| match event {
             LockScreenEvent::Unlocked => {
                 // Grow first, then show the vault, so it never squeezes into
@@ -101,11 +108,7 @@ impl ClawlockApp {
                 let grow = window_size::resize_centered(window, this.vault_size, cx);
                 cx.spawn_in(window, async move |this, cx| {
                     grow.await;
-                    this.update(cx, |this, cx| {
-                        this.screen = Screen::Unlocked;
-                        cx.notify();
-                    })
-                    .ok();
+                    this.update_in(cx, |this, window, cx| this.show_vault(window, cx)).ok();
                 })
                 .detach();
             }
@@ -117,8 +120,20 @@ impl ClawlockApp {
         cx.notify();
     }
 
+    fn show_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| VaultView::new(self.vault.clone(), window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            VaultViewEvent::Lock => this.lock(&LockVault, window, cx),
+        });
+        self._subscriptions.truncate(1);
+        self._subscriptions.push(sub);
+        window.focus(&view.read(cx).list_focus_handle(), cx);
+        self.screen = Screen::Unlocked(view);
+        cx.notify();
+    }
+
     fn lock(&mut self, _: &LockVault, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.screen, Screen::Unlocked) {
+        if matches!(self.screen, Screen::Unlocked(_)) {
             self.vault.lock();
             self.vault_size = window_size::current(window);
             // Show the lock screen first, then shrink once it has been drawn.
@@ -133,49 +148,18 @@ impl ClawlockApp {
         }
     }
 
-    /// Placeholder until step 2 adds the real vault screen.
-    fn render_unlocked(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme().colors.clone();
-        let count = self.vault.entries().map(|e| e.len()).unwrap_or(0);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(12.))
-            .bg(theme.background)
-            .child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).child("Vault unlocked"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{count} {}. The full vault screen arrives in step 2.",
-                        if count == 1 { "entry" } else { "entries" }
-                    )),
-            )
-            .child(
-                Button::new("lock")
-                    .primary()
-                    .large()
-                    .icon(Icon::new(IconName::Lock))
-                    .label("Lock vault")
-                    .on_click(cx.listener(|this, _, window, cx| this.lock(&LockVault, window, cx))),
-            )
-    }
 }
 
 impl Render for ClawlockApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match &self.screen {
             Screen::Locked(lock) => div().size_full().child(lock.clone()),
-            Screen::Unlocked => {
-                // Keep a focus target so shortcuts like cmd-w/cmd-l work with no input focused.
+            Screen::Unlocked(view) => {
+                // Keep a focus target so the list's shortcuts (and cmd-w/cmd-l) work.
                 if !self.focus_handle.contains_focused(window, cx) {
-                    window.focus(&self.focus_handle, cx);
+                    window.focus(&view.read(cx).list_focus_handle(), cx);
                 }
-                self.render_unlocked(cx)
+                div().size_full().child(view.clone())
             }
         };
         div()

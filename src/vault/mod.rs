@@ -156,8 +156,10 @@ impl Vault {
         result
     }
 
+    /// Forget the key and clear a password we copied from the clipboard.
     pub fn lock(&self) {
         self.state.clear_key();
+        clipboard::clear_now();
     }
 
     pub fn add_entry(&self, credential: Credential) -> Result<PasswordEntry, String> {
@@ -248,7 +250,7 @@ impl Vault {
     /// Lock if idle past the timeout. Returns true if it just locked.
     pub fn auto_lock_if_idle(&self) -> bool {
         if self.state.should_auto_lock() {
-            self.state.clear_key();
+            self.lock();
             true
         } else {
             false
