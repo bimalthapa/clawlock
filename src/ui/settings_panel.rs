@@ -2,22 +2,50 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::radio::Radio;
+use gpui_kit::component::{ActiveTheme, Icon, WindowExt};
+use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
 use clawlock::settings::{AUTO_LOCK_CHOICES, ThemeChoice};
 use clawlock::vault::{Vault, clipboard};
 
+use super::change_password::{self, ChangePasswordEvent, ChangePasswordForm};
 use super::{prefs, theme};
 
 pub struct SettingsPanel {
     vault: Arc<Vault>,
+    password_changed: bool,
+    password_subscription: Option<Subscription>,
 }
 
 impl SettingsPanel {
     pub fn new(vault: Arc<Vault>) -> Self {
-        Self { vault }
+        Self { vault, password_changed: false, password_subscription: None }
+    }
+
+    fn open_change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault.touch();
+        let vault = self.vault.clone();
+        let form = cx.new(|cx| ChangePasswordForm::new(vault, window, cx));
+        self.password_subscription = Some(cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+            ChangePasswordEvent::Changed => {
+                // Close only the password dialog; Settings stays open underneath.
+                window.close_dialog(cx);
+                this.password_subscription = None;
+                this.password_changed = true;
+                cx.notify();
+            }
+        }));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            dialog
+                .title("Change master password")
+                .w(px(440.))
+                .margin_top(px(80.))
+                .child(form.clone())
+                .footer(change_password::footer(form.clone(), cx))
+        });
     }
 }
 
@@ -96,6 +124,22 @@ impl Render for SettingsPanel {
                 cx,
             ))
             .child(section("Appearance", None, appearance, cx))
+            .child(section(
+                "Master password",
+                Some(if self.password_changed {
+                    "Changed. Use your new master password from now on.".into()
+                } else {
+                    "The password that unlocks your vault.".into()
+                }),
+                div().child(
+                    Button::new("change-password")
+                        .outline()
+                        .icon(Icon::new(IconName::KeyRound))
+                        .label("Change master password…")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_change_password(window, cx))),
+                ),
+                cx,
+            ))
             .child(
                 div().text_sm().text_color(cx.theme().muted_foreground).child(format!(
                     "Copied passwords are cleared from the clipboard after {} seconds, and when Clawlock locks or quits.",

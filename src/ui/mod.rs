@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod assets;
+pub mod change_password;
 pub mod entry_form;
 pub mod generator_panel;
 pub mod listing;

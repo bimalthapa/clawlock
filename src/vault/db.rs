@@ -143,6 +143,18 @@ pub fn update_entry_row(
 }
 
 /// Delete an entry by ID.
+/// Replace an entry's encrypted blob without touching its dates
+/// (for re-encrypting under a new master password).
+pub fn replace_entry_blob(conn: &Connection, id: &str, encrypted: &[u8]) -> Result<(), String> {
+    let changed = conn
+        .execute("UPDATE entries SET encrypted_data = ?1 WHERE id = ?2", params![encrypted, id])
+        .map_err(|e| format!("Failed to re-encrypt entry: {}", e))?;
+    if changed != 1 {
+        return Err(format!("Entry not found: {}", id));
+    }
+    Ok(())
+}
+
 pub fn delete_entry(conn: &Connection, id: &str) -> Result<(), String> {
     let rows = conn
         .execute("DELETE FROM entries WHERE id = ?1", params![id])

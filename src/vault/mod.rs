@@ -79,6 +79,9 @@ fn iso_to_millis(iso: &str) -> i64 {
 
 const LOCKED: &str = "Vault is locked";
 
+/// Shortest master password allowed (same rule as the Tauri app).
+pub const MIN_MASTER_LEN: usize = 8;
+
 /// The vault: one SQLite connection plus the in-memory key.
 /// `Send + Sync`, so slow work (Argon2 unlock) can run off the UI thread.
 pub struct Vault {
@@ -153,6 +156,56 @@ impl Vault {
             Ok(())
         })();
         master_password.zeroize();
+        result
+    }
+
+    /// Change the master password: check `current`, then re-encrypt every
+    /// entry under a key from `new` (fresh salt) in one transaction, so the
+    /// vault is never left half old, half new. Stays unlocked with the new key.
+    /// Zeroizes both inputs. Slow (two Argon2id runs): call it off the UI thread.
+    pub fn change_master_password(&self, current: &mut String, new: &mut String) -> Result<(), String> {
+        let result = (|| {
+            if !self.state.is_unlocked() {
+                return Err(LOCKED.to_string());
+            }
+            if new.chars().count() < MIN_MASTER_LEN {
+                return Err(format!("The new master password needs at least {MIN_MASTER_LEN} characters"));
+            }
+            let (salt, token) = {
+                let conn = self.conn();
+                let salt = db::get_meta(&conn, "salt")?.ok_or("Vault not initialized: no salt found")?;
+                let token = db::get_meta(&conn, "verification_token")?
+                    .ok_or("Vault not initialized: no verification token found")?;
+                (salt, token)
+            };
+            let old_key = crypto::derive_key(current, &salt)?;
+            if !crypto::verify_master_password(&old_key, &token) {
+                return Err("Invalid master password".to_string());
+            }
+            let new_salt = crypto::generate_salt();
+            let new_key = crypto::derive_key(new, &new_salt)?;
+            let new_token = crypto::create_verification_token(&new_key)?;
+
+            let mut conn = self.conn();
+            let tx = conn.transaction().map_err(|e| format!("Failed to start transaction: {}", e))?;
+            for (id, blob, _, _) in db::get_all_entries(&tx)? {
+                let mut plain = crypto::decrypt(&old_key, &blob)?;
+                let encrypted = crypto::encrypt(&new_key, &plain);
+                plain.zeroize();
+                db::replace_entry_blob(&tx, &id, &encrypted?)?;
+            }
+            db::set_meta(&tx, "salt", &new_salt)?;
+            db::set_meta(&tx, "verification_token", &new_token)?;
+            // Dropping `tx` without commit (any `?` above) rolls everything back.
+            tx.commit().map_err(|e| format!("Failed to save the new master password: {}", e))?;
+
+            // If the vault was locked while this ran, stay locked: the new
+            // password is saved either way.
+            self.state.replace_key_if_unlocked(new_key);
+            Ok(())
+        })();
+        current.zeroize();
+        new.zeroize();
         result
     }
 
@@ -359,6 +412,66 @@ mod tests {
         assert_eq!(reopened.status().unwrap(), VaultStatus { initialized: true, unlocked: false });
         reopened.unlock(&mut "pw-12345678".to_string()).unwrap();
         assert_eq!(reopened.entries().unwrap()[0].title, "Bank");
+    }
+
+    #[test]
+    fn change_master_password_reencrypts_everything() {
+        let t = temp_vault();
+        let v = &t.vault;
+        v.initialize(&mut "old-password-1".to_string()).unwrap();
+        let a = v.add_entry(cred("GitHub", "gh-secret")).unwrap();
+        let b = v.add_entry(cred("Bank", "bank-secret")).unwrap();
+        let before = v.entries().unwrap();
+        let salt_before = db::get_meta(&v.conn(), "salt").unwrap();
+
+        let mut current = "old-password-1".to_string();
+        let mut new = "new-password-2".to_string();
+        v.change_master_password(&mut current, &mut new).unwrap();
+        assert!(current.is_empty() && new.is_empty(), "both inputs are zeroized");
+
+        // Still unlocked, same entries (dates untouched), same passwords.
+        assert_eq!(v.entries().unwrap(), before);
+        assert_eq!(&*v.password(&a.id).unwrap(), "gh-secret");
+        assert_eq!(&*v.password(&b.id).unwrap(), "bank-secret");
+        assert_ne!(db::get_meta(&v.conn(), "salt").unwrap(), salt_before, "fresh salt");
+
+        // Only the new password opens it now.
+        v.lock();
+        assert_eq!(v.unlock(&mut "old-password-1".to_string()).unwrap_err(), "Invalid master password");
+        v.unlock(&mut "new-password-2".to_string()).unwrap();
+        assert_eq!(&*v.password(&b.id).unwrap(), "bank-secret");
+    }
+
+    #[test]
+    fn change_master_password_rejects_wrong_current_or_short_new() {
+        let t = temp_vault();
+        let v = &t.vault;
+        v.initialize(&mut "old-password-1".to_string()).unwrap();
+        let e = v.add_entry(cred("GitHub", "gh-secret")).unwrap();
+
+        let mut wrong = "not-it-at-all".to_string();
+        let mut new = "new-password-2".to_string();
+        assert_eq!(
+            v.change_master_password(&mut wrong, &mut new).unwrap_err(),
+            "Invalid master password"
+        );
+        assert!(wrong.is_empty() && new.is_empty());
+
+        let mut short = "short".to_string();
+        assert!(v.change_master_password(&mut "old-password-1".to_string(), &mut short).is_err());
+
+        // Nothing changed: the old password still works and data is intact.
+        v.lock();
+        v.unlock(&mut "old-password-1".to_string()).unwrap();
+        assert_eq!(&*v.password(&e.id).unwrap(), "gh-secret");
+
+        // A key is only swapped in while unlocked (locking mid-change stays locked).
+        v.lock();
+        assert!(!v.state.replace_key_if_unlocked(crypto::derive_key("x", &crypto::generate_salt()).unwrap()));
+        assert!(!v.status().unwrap().unlocked);
+
+        // Needs an unlocked vault.
+        assert!(v.change_master_password(&mut "old-password-1".to_string(), &mut "new-password-2".to_string()).is_err());
     }
 
     #[test]

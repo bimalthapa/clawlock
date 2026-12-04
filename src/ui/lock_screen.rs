@@ -8,13 +8,11 @@ use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::*;
 use zeroize::Zeroize;
 
-use clawlock::vault::Vault;
+use clawlock::vault::{MIN_MASTER_LEN, Vault};
 
 use super::assets::CLAW_ICON;
 use super::prefs;
 
-/// Minimum master password length, same rule as the Tauri app.
-const MIN_MASTER_LEN: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

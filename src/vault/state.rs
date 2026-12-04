@@ -26,6 +26,19 @@ impl VaultState {
         self.touch();
     }
 
+    /// Swap in a new key only if a key is still held (i.e. nobody locked the
+    /// vault meanwhile). Check and swap happen under one lock. Returns true if swapped.
+    pub fn replace_key_if_unlocked(&self, key: SecretKey) -> bool {
+        let mut guard = self.encryption_key.lock().unwrap();
+        if guard.is_none() {
+            return false;
+        }
+        *guard = Some(key);
+        drop(guard);
+        self.touch();
+        true
+    }
+
     pub fn clear_key(&self) {
         *self.encryption_key.lock().unwrap() = None;
         *self.last_activity.lock().unwrap() = None;
