@@ -1,7 +1,11 @@
 //! The Locksmith theme: aluminium/graphite light, gunmetal/steel dark, brass accent.
 
-use gpui_kit::component::theme::{Theme, ThemeRegistry};
+use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::{App, Window};
+
+use clawlock::settings::ThemeChoice;
+
+use super::prefs;
 
 const LOCKSMITH_JSON: &str = include_str!("../../assets/themes/locksmith.json");
 const LIGHT: &str = "Locksmith Light";
@@ -25,7 +29,12 @@ pub fn install(cx: &mut App) {
     theme.dark_theme = dark;
 }
 
-/// Match the Mac's current light/dark setting.
-pub fn follow_system(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
+/// Apply the theme setting: follow macOS, or force light or dark.
+/// Also call this when macOS switches appearance.
+pub fn apply(window: &mut Window, cx: &mut App) {
+    match prefs::get(cx).theme {
+        ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
+        ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
 }

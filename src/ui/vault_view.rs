@@ -19,6 +19,7 @@ use clawlock::vault::{PasswordEntry, Vault, clipboard};
 use super::assets::CLAW_ICON;
 use super::entry_form::{EntryForm, EntryFormEvent};
 use super::generator_panel::{GeneratorEvent, GeneratorPanel};
+use super::settings_panel::SettingsPanel;
 use clawlock::vault::generator::GeneratorOptions;
 use super::listing::{self, Filter};
 
@@ -34,7 +35,8 @@ actions!(
         NewEntry,
         EditEntry,
         DeleteEntry,
-        OpenGenerator
+        OpenGenerator,
+        OpenSettings
     ]
 );
 
@@ -48,6 +50,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-f", FocusSearch, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-n", NewEntry, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-g", OpenGenerator, Some(VIEW_CONTEXT)),
+        KeyBinding::new("cmd-,", OpenSettings, Some(VIEW_CONTEXT)),
         KeyBinding::new("cmd-e", EditEntry, Some(LIST_CONTEXT)),
         KeyBinding::new("cmd-backspace", DeleteEntry, Some(LIST_CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(LIST_CONTEXT)),
@@ -468,6 +471,27 @@ impl VaultView {
         });
     }
 
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.vault.touch();
+        let vault = self.vault.clone();
+        let panel = cx.new(|_| SettingsPanel::new(vault));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Settings")
+                .w(px(460.))
+                .margin_top(px(64.))
+                .child(panel.clone())
+                .footer(
+                    div().flex().justify_end().child(
+                        Button::new("done").primary().label("Done").on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
     fn after_save(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.form_subscription = None;
         self.reload(window, cx);
@@ -616,6 +640,12 @@ impl VaultView {
                         .icon(Icon::new(IconName::Dices))
                         .tooltip("Password generator (⌘G)")
                         .on_click(cx.listener(|this, _, window, cx| this.open_generator(&OpenGenerator, window, cx))),
+                ).child(
+                    Button::new("settings")
+                        .ghost()
+                        .icon(Icon::new(IconName::Settings))
+                        .tooltip("Settings (⌘,)")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_settings(&OpenSettings, window, cx))),
                 ).child(
                     Button::new("lock")
                         .ghost()
@@ -1004,6 +1034,7 @@ impl Render for VaultView {
             .on_action(cx.listener(Self::focus_search))
             .on_action(cx.listener(Self::new_entry))
             .on_action(cx.listener(Self::open_generator))
+            .on_action(cx.listener(Self::open_settings))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.render_sidebar(cx))

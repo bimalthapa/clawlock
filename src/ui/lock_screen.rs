@@ -11,6 +11,7 @@ use zeroize::Zeroize;
 use clawlock::vault::Vault;
 
 use super::assets::CLAW_ICON;
+use super::prefs;
 
 /// Minimum master password length, same rule as the Tauri app.
 const MIN_MASTER_LEN: usize = 8;
@@ -176,6 +177,20 @@ impl LockScreen {
     }
 }
 
+impl LockScreen {
+    /// "Locks again after 5 minutes idle", from the auto-lock setting.
+    fn auto_lock_hint(&self, cx: &App) -> Option<String> {
+        if self.mode != Mode::Unlock {
+            return None;
+        }
+        match prefs::get(cx).auto_lock_minutes {
+            0 => None,
+            1 => Some("Locks again after 1 minute idle".into()),
+            m => Some(format!("Locks again after {m} minutes idle")),
+        }
+    }
+}
+
 fn v_flex_gap(gap: f32) -> Div {
     div().flex().flex_col().gap(px(gap))
 }
@@ -254,7 +269,10 @@ impl Render for LockScreen {
                             .text_color(theme.muted_foreground)
                             .child(subtitle),
                     )
-                    .child(form),
+                    .child(form)
+                    .children(self.auto_lock_hint(cx).map(|hint| {
+                        div().mt(px(18.)).text_size(px(12.)).text_color(theme.muted_foreground).child(hint)
+                    })),
             )
     }
 }

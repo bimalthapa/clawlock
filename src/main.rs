@@ -19,6 +19,7 @@ fn main() {
             gpui_kit::init(cx);
             ui::assets::load_fonts(cx);
             ui::theme::install(cx);
+            ui::prefs::init(cx);
             ui::app::init(cx);
             ui::app::open_main_window(vault, cx);
         });

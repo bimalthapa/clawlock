@@ -10,7 +10,7 @@ use clawlock::vault::{Vault, clipboard};
 
 use super::lock_screen::{LockScreen, LockScreenEvent};
 use super::vault_view::{self, VaultView, VaultViewEvent};
-use super::{theme, window_size};
+use super::{prefs, theme, window_size};
 
 actions!(clawlock, [Quit, CloseWindow, LockVault]);
 
@@ -29,6 +29,8 @@ pub fn init(cx: &mut App) {
         Menu {
             name: "Clawlock".into(),
             items: vec![
+                MenuItem::action("Settings…", vault_view::OpenSettings),
+                MenuItem::separator(),
                 MenuItem::action("Lock Vault", LockVault),
                 MenuItem::separator(),
                 MenuItem::action("Quit Clawlock", Quit),
@@ -73,7 +75,7 @@ pub fn open_main_window(vault: Arc<Vault>, cx: &mut App) {
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
-        theme::follow_system(window, cx);
+        theme::apply(window, cx);
         cx.new(|cx| ClawlockApp::new(vault, window, cx))
     })
     .expect("failed to open the Clawlock window");
@@ -88,24 +90,75 @@ enum Screen {
 pub struct ClawlockApp {
     vault: Arc<Vault>,
     screen: Screen,
-    /// Size to restore when unlocking: the default, then whatever was last used.
+    /// Size to restore when unlocking: the saved size (or default), then
+    /// whatever the unlocked window was last resized to.
     vault_size: Size<Pixels>,
     focus_handle: FocusHandle,
+    /// Writes the window size to settings a moment after resizing stops.
+    save_size: Option<Task<()>>,
+    /// Events from the current screen (lock screen or vault view).
+    screen_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
+    _auto_lock: Task<()>,
 }
+
+/// How often to check whether the vault has been idle long enough to lock.
+const AUTO_LOCK_CHECK: Duration = Duration::from_secs(5);
+/// Wait this long after the last resize before saving the size.
+const SAVE_SIZE_AFTER: Duration = Duration::from_millis(600);
 
 impl ClawlockApp {
     fn new(vault: Arc<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let appearance = cx.observe_window_appearance(window, |_, window, cx| {
-            theme::follow_system(window, cx);
+        let settings = prefs::get(cx);
+        vault.set_lock_timeout(settings.auto_lock_secs());
+        let vault_size = match (settings.window_width, settings.window_height) {
+            (Some(w), Some(h)) => size(px(w).max(window_size::MIN.width), px(h).max(window_size::MIN.height)),
+            _ => window_size::VAULT_DEFAULT,
+        };
+
+        let appearance = cx.observe_window_appearance(window, |_, window, cx| theme::apply(window, cx));
+        let bounds = cx.observe_window_bounds(window, |this, window, cx| {
+            // Only the unlocked size is remembered, not the lock screen or a
+            // size mid-animation (the screen switches after growing, before shrinking).
+            if matches!(this.screen, Screen::Unlocked(_)) {
+                this.vault_size = window_size::current(window);
+                this.schedule_size_save(cx);
+            }
         });
+        // Typing anywhere counts as activity, dialogs included (they're drawn
+        // outside this view, so the capture handlers in render don't see them).
+        let typing = {
+            let vault = vault.clone();
+            cx.observe_keystrokes(move |_, _, _, _| vault.touch())
+        };
+        let quit = cx.on_app_quit(|this, cx| {
+            this.save_size_now(cx);
+            async {}
+        });
+        let auto_lock = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTO_LOCK_CHECK).await;
+                let alive = this.update_in(cx, |this, window, cx| {
+                    if this.vault.auto_lock_if_idle() {
+                        this.lock(&LockVault, window, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
         let lock = cx.new(|cx| LockScreen::new(vault.clone(), window, cx));
         let mut this = Self {
             vault,
             screen: Screen::Locked(lock.clone()),
-            vault_size: window_size::VAULT_DEFAULT,
+            vault_size,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![appearance],
+            save_size: None,
+            screen_subscription: None,
+            _subscriptions: vec![appearance, bounds, typing, quit],
+            _auto_lock: auto_lock,
         };
         this.set_lock_screen(lock, window, cx);
         this
@@ -129,9 +182,7 @@ impl ClawlockApp {
                 .detach();
             }
         });
-        // Keep only the window-appearance subscription plus this one.
-        self._subscriptions.truncate(1);
-        self._subscriptions.push(sub);
+        self.screen_subscription = Some(sub);
         self.screen = Screen::Locked(lock);
         cx.notify();
     }
@@ -141,8 +192,7 @@ impl ClawlockApp {
         let sub = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             VaultViewEvent::Lock => this.lock(&LockVault, window, cx),
         });
-        self._subscriptions.truncate(1);
-        self._subscriptions.push(sub);
+        self.screen_subscription = Some(sub);
         window.focus(&view.read(cx).list_focus_handle(), cx);
         self.screen = Screen::Unlocked(view);
         cx.notify();
@@ -154,6 +204,7 @@ impl ClawlockApp {
             window.close_all_dialogs(cx);
             self.vault.lock();
             self.vault_size = window_size::current(window);
+            self.save_size_now(cx);
             // Show the lock screen first, then shrink once it has been drawn.
             self.show_lock_screen(window, cx);
             cx.spawn_in(window, async move |_, cx| {
@@ -166,6 +217,21 @@ impl ClawlockApp {
         }
     }
 
+    fn schedule_size_save(&mut self, cx: &mut Context<Self>) {
+        self.save_size = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_SIZE_AFTER).await;
+            this.update(cx, |this, cx| this.save_size_now(cx)).ok();
+        }));
+    }
+
+    fn save_size_now(&mut self, cx: &mut App) {
+        self.save_size = None;
+        let (w, h) = (self.vault_size.width / px(1.), self.vault_size.height / px(1.));
+        prefs::update(cx, |s| {
+            s.window_width = Some(w.round());
+            s.window_height = Some(h.round());
+        });
+    }
 }
 
 impl Render for ClawlockApp {
@@ -182,8 +248,13 @@ impl Render for ClawlockApp {
                 div().size_full().child(view.clone())
             }
         };
+        // Clicks and scrolling in the window count as activity for auto-lock
+        // (key presses are observed app-wide in `new`).
+        let (v1, v2) = (self.vault.clone(), self.vault.clone());
         div()
             .size_full()
+            .capture_any_mouse_down(move |_, _, _| v1.touch())
+            .on_scroll(move |_, _, _| v2.touch())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::lock))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
