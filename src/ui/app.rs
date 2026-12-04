@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::{ActiveTheme, WindowExt};
 use gpui_kit::*;
 
 use clawlock::vault::{Vault, clipboard};
@@ -25,15 +25,30 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-l", LockVault, None),
     ]);
-    cx.set_menus(vec![Menu {
-        name: "Clawlock".into(),
-        items: vec![
-            MenuItem::action("Lock Vault", LockVault),
-            MenuItem::separator(),
-            MenuItem::action("Quit Clawlock", Quit),
-        ],
-        disabled: false,
-    }]);
+    cx.set_menus(vec![
+        Menu {
+            name: "Clawlock".into(),
+            items: vec![
+                MenuItem::action("Lock Vault", LockVault),
+                MenuItem::separator(),
+                MenuItem::action("Quit Clawlock", Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Entry".into(),
+            items: vec![
+                MenuItem::action("New Entry…", vault_view::NewEntry),
+                MenuItem::action("Edit Entry…", vault_view::EditEntry),
+                MenuItem::separator(),
+                MenuItem::action("Copy Password", vault_view::CopyPassword),
+                MenuItem::action("Copy Username", vault_view::CopyUsername),
+                MenuItem::separator(),
+                MenuItem::action("Delete Entry…", vault_view::DeleteEntry),
+            ],
+            disabled: false,
+        },
+    ]);
     // A Mac app normally keeps running with no windows; Clawlock is one window.
     cx.on_window_closed(|cx, _window_id| {
         if cx.windows().is_empty() {
@@ -134,6 +149,8 @@ impl ClawlockApp {
 
     fn lock(&mut self, _: &LockVault, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.screen, Screen::Unlocked(_)) {
+            // A New/Edit form or delete prompt must not outlive the vault view.
+            window.close_all_dialogs(cx);
             self.vault.lock();
             self.vault_size = window_size::current(window);
             // Show the lock screen first, then shrink once it has been drawn.
@@ -156,7 +173,9 @@ impl Render for ClawlockApp {
             Screen::Locked(lock) => div().size_full().child(lock.clone()),
             Screen::Unlocked(view) => {
                 // Keep a focus target so the list's shortcuts (and cmd-w/cmd-l) work.
-                if !self.focus_handle.contains_focused(window, cx) {
+                // Only when nothing has focus: dialogs and menus live outside this
+                // view, and taking focus from them would swallow their typing.
+                if window.focused(cx).is_none() {
                     window.focus(&view.read(cx).list_focus_handle(), cx);
                 }
                 div().size_full().child(view.clone())

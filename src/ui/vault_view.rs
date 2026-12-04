@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zeroize::Zeroizing;
@@ -16,11 +17,22 @@ use zeroize::Zeroizing;
 use clawlock::vault::{PasswordEntry, Vault, clipboard};
 
 use super::assets::CLAW_ICON;
+use super::entry_form::{EntryForm, EntryFormEvent};
 use super::listing::{self, Filter};
 
 actions!(
     vault_view,
-    [SelectPrev, SelectNext, ToggleDetails, CopyPassword, CopyUsername, FocusSearch]
+    [
+        SelectPrev,
+        SelectNext,
+        ToggleDetails,
+        CopyPassword,
+        CopyUsername,
+        FocusSearch,
+        NewEntry,
+        EditEntry,
+        DeleteEntry
+    ]
 );
 
 const VIEW_CONTEXT: &str = "VaultView";
@@ -31,6 +43,9 @@ const NOTE_FOR: Duration = Duration::from_secs(3);
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-f", FocusSearch, Some(VIEW_CONTEXT)),
+        KeyBinding::new("cmd-n", NewEntry, Some(VIEW_CONTEXT)),
+        KeyBinding::new("cmd-e", EditEntry, Some(LIST_CONTEXT)),
+        KeyBinding::new("cmd-backspace", DeleteEntry, Some(LIST_CONTEXT)),
         KeyBinding::new("up", SelectPrev, Some(LIST_CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(LIST_CONTEXT)),
         KeyBinding::new("enter", ToggleDetails, Some(LIST_CONTEXT)),
@@ -61,6 +76,7 @@ pub struct VaultView {
     list_focus: FocusHandle,
     scroll: ScrollHandle,
     ticker: Option<Task<()>>,
+    form_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -91,6 +107,7 @@ impl VaultView {
             list_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             ticker: None,
+            form_subscription: None,
             _subscriptions: vec![sub],
         };
         this.reload(window, cx);
@@ -318,6 +335,140 @@ impl VaultView {
         }
     }
 
+    // ----- add, edit, delete -----
+
+    fn new_entry(&mut self, _: &NewEntry, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_entry_dialog(None, window, cx);
+    }
+
+    fn edit_entry(&mut self, _: &EditEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected.clone() {
+            self.open_entry_dialog(Some(id), window, cx);
+        }
+    }
+
+    fn delete_entry(&mut self, _: &DeleteEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected.clone() {
+            self.confirm_delete(id, window, cx);
+        }
+    }
+
+    /// Category names already in use, for the form's quick picks.
+    fn category_names(&self) -> Vec<String> {
+        listing::filters(&self.entries)
+            .into_iter()
+            .filter_map(|(f, _)| match f {
+                Filter::Category(name) => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn open_entry_dialog(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.vault.touch();
+        let existing = id.and_then(|id| self.entries.iter().find(|e| e.id == id).cloned());
+        let categories = self.category_names();
+        let vault = self.vault.clone();
+        let form = cx.new(|cx| EntryForm::new(vault, existing.as_ref(), categories, window, cx));
+        self.form_subscription = Some(cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+            EntryFormEvent::Saved(id) => {
+                window.close_dialog(cx);
+                this.after_save(id.clone(), window, cx);
+            }
+        }));
+
+        let is_new = form.read(cx).is_new();
+        let (title, save_label) = if is_new { ("New entry", "Add entry") } else { ("Edit entry", "Save changes") };
+        window.open_dialog(cx, move |dialog, _, _| {
+            let save_form = form.clone();
+            dialog
+                .title(title)
+                .w(px(480.))
+                .margin_top(px(48.))
+                .child(form.clone())
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("save").primary().label(save_label).on_click(
+                            move |_, window, cx| {
+                                save_form.update(cx, |form, cx| form.save(window, cx));
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn after_save(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_subscription = None;
+        self.reload(window, cx);
+        // Make sure the saved entry is on screen.
+        if !self.visible().iter().any(|e| e.id == id) {
+            self.filter = Filter::All;
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            self.query.clear();
+        }
+        if let Some(ix) = self.visible().iter().position(|e| e.id == id) {
+            self.select_index(ix, cx);
+        }
+        self.expanded = Some(id);
+        self.revealed = None;
+        self.show_note("Saved".into(), false, cx);
+        self.focus_list(window, cx);
+    }
+
+    fn confirm_delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(entry) = self.entries.iter().find(|e| e.id == id) else { return };
+        let title = format!("Delete “{}”?", entry.title);
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let id = id.clone();
+            alert
+                .confirm()
+                .title(title.clone())
+                .description("Its password and notes will be gone for good. This can't be undone.")
+                .ok_text("Delete")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| this.delete(&id, window, cx)).ok();
+                    true
+                })
+        });
+    }
+
+    fn delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault.touch();
+        let ix = self.visible().iter().position(|e| e.id == id);
+        let title = self.entries.iter().find(|e| e.id == id).map(|e| e.title.clone()).unwrap_or_default();
+        if let Err(e) = self.vault.delete_entry(id) {
+            self.show_note(format!("Couldn't delete: {e}"), true, cx);
+            return;
+        }
+        self.reload(window, cx);
+        // Select the entry that took its place, so the keyboard keeps working.
+        if let Some(ix) = ix {
+            let len = self.visible().len();
+            if len > 0 {
+                self.select_index(ix.min(len - 1), cx);
+            }
+        }
+        self.show_note(format!("Deleted “{title}”"), false, cx);
+        self.focus_list(window, cx);
+    }
+
     // ----- rendering -----
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -433,6 +584,14 @@ impl VaultView {
                             .suffix(Kbd::label("⌘F").outline()),
                     ),
             )
+            .child(
+                Button::new("new-entry")
+                    .primary()
+                    .icon(Icon::new(IconName::Plus))
+                    .label("New entry")
+                    .tooltip("New entry (⌘N)")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_entry_dialog(None, window, cx))),
+            )
     }
 
     fn render_row(&self, ix: usize, entry: &PasswordEntry, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -452,9 +611,14 @@ impl VaultView {
         };
         let id_user = id.clone();
         let id_pw = id.clone();
+        let id_menu = id.clone();
+        let view = cx.entity().downgrade();
         let actions = div()
             .flex()
             .gap(px(2.))
+            // Clicks on these buttons shouldn't also open/close the row.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(copy_button("copy-user", IconName::User, "Copy username (⇧⌘C)").on_click(cx.listener(
                 move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -466,7 +630,33 @@ impl VaultView {
                     cx.stop_propagation();
                     this.copy_password(&id_pw, cx);
                 },
-            )));
+            )))
+            .child(
+                Button::new(("more", ix))
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::Ellipsis))
+                    .tab_stop(false)
+                    .dropdown_menu(move |menu, _, _| {
+                        let (edit_view, edit_id) = (view.clone(), id_menu.clone());
+                        let (delete_view, delete_id) = (view.clone(), id_menu.clone());
+                        menu.item(PopupMenuItem::new("Edit…").icon(IconName::Pencil).on_click(
+                            move |_, window, cx| {
+                                edit_view
+                                    .update(cx, |this, cx| this.open_entry_dialog(Some(edit_id.clone()), window, cx))
+                                    .ok();
+                            },
+                        ))
+                        .separator()
+                        .item(PopupMenuItem::new("Delete…").icon(IconName::Trash).danger().on_click(
+                            move |_, window, cx| {
+                                delete_view
+                                    .update(cx, |this, cx| this.confirm_delete(delete_id.clone(), window, cx))
+                                    .ok();
+                            },
+                        ))
+                    }),
+            );
 
         let summary = div()
             .flex()
@@ -599,9 +789,18 @@ impl VaultView {
         if self.entries.is_empty() {
             return empty_state(
                 "Your vault is empty",
-                "Entries you add will appear here.".into(),
+                "Add your first login to get started.".into(),
                 theme.muted_foreground,
                 cx,
+            )
+            .child(
+                div().mt(px(12.)).child(
+                    Button::new("first-entry")
+                        .primary()
+                        .icon(Icon::new(IconName::Plus))
+                        .label("New entry")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_entry_dialog(None, window, cx))),
+                ),
             )
             .into_any_element();
         }
@@ -631,6 +830,8 @@ impl VaultView {
             .on_action(cx.listener(Self::toggle_details))
             .on_action(cx.listener(Self::copy_password_action))
             .on_action(cx.listener(Self::copy_username_action))
+            .on_action(cx.listener(Self::edit_entry))
+            .on_action(cx.listener(Self::delete_entry))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -735,6 +936,7 @@ impl Render for VaultView {
             .flex()
             .key_context(VIEW_CONTEXT)
             .on_action(cx.listener(Self::focus_search))
+            .on_action(cx.listener(Self::new_entry))
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.render_sidebar(cx))
