@@ -14,3 +14,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 uuid = { version = "1.29.3", features = ["v4"] }
 zeroize = "1"
+
+# Native window access to resize the window around its centre (lock screen <-> vault).
+# Same versions gpui already uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+raw-window-handle = "0.6"
