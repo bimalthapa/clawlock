@@ -1,0 +1,16 @@
+[package]
+name = "clawlock"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arboard = "3"
+chrono = "0.4.45"
+dirs = "7.0.0"
+gpui-kit = "=0.12.0"
+orion = "0.17"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+uuid = { version = "1.29.3", features = ["v4"] }
+zeroize = "1"
